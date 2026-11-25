@@ -421,6 +421,26 @@ static object * mk_compacted_region(b_obj_arg ofname, object * root,
     return r;
 }
 
+/** lean4-snap: a region path may name a byte range of a larger file, `<file>?offset=<n>&size=<m>`, so that many
+    modules can live in one file (e.g. one memfd holding a whole closure). `n` should be a multiple of the page
+    size for the region to be mapped rather than copied. Returns false for an ordinary path. */
+static bool parse_ranged_path(std::string const & fn, std::string & file, size_t & offset, size_t & size) {
+    size_t q = fn.rfind("?offset=");
+    if (q == std::string::npos) return false;
+    char const * p = fn.c_str() + q + strlen("?offset=");
+    char * end = nullptr;
+    errno = 0;
+    unsigned long long off = strtoull(p, &end, 10);
+    if (errno != 0 || end == p || strncmp(end, "&size=", 6) != 0) return false;
+    p = end + 6;
+    unsigned long long sz = strtoull(p, &end, 10);
+    if (errno != 0 || end == p || *end != '\0') return false;
+    file = fn.substr(0, q);
+    offset = static_cast<size_t>(off);
+    size = static_cast<size_t>(sz);
+    return true;
+}
+
 // Implements `Lean.CompactedRegion.read`. Loads a compacted region from disk. `odep_regions`
 // carries `CompactedRegion`s whose address ranges must be known to resolve cross-region pointers
 // in this file. Returns `(α × CompactedRegion)`, where `α` is the type the Lean caller asks the
@@ -428,9 +448,16 @@ static object * mk_compacted_region(b_obj_arg ofname, object * root,
 // using a type compatible with what was saved (see `CompactedRegion.read`).
 extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_obj_arg odep_regions) {
     std::string olean_fn(lean_string_cstr(ofname));
+    std::string open_fn = olean_fn;
+    size_t file_offset = 0;
+    size_t range_size = 0;
+    bool ranged = parse_ranged_path(olean_fn, open_fn, file_offset, range_size);
     try {
         std::vector<region_view> dep_regions = extract_dep_regions(odep_regions);
 #ifdef LEAN_WINDOWS
+        if (ranged) {
+            return io_result_mk_error((sstream() << "byte-range region paths are not supported on Windows: '" << olean_fn << "'").str());
+        }
         HANDLE h_file = CreateFile(olean_fn.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         if (h_file == INVALID_HANDLE_VALUE) {
             return io_result_mk_error((sstream() << "failed to open file '" << olean_fn << "': " << GetLastError()).str());
@@ -442,7 +469,7 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
         }
         file_descriptor fd(raw_fd);
 #else
-        file_descriptor fd(open(olean_fn.c_str(), O_RDONLY));
+        file_descriptor fd(open(open_fn.c_str(), O_RDONLY));
         if (!fd) {
             return io_result_mk_error((sstream() << "failed to open file '" << olean_fn << "': " << strerror(errno)).str());
         }
@@ -453,6 +480,15 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
             return io_result_mk_error((sstream() << "failed to stat file '" << olean_fn << "': " << strerror(errno)).str());
         }
         size_t size = st.st_size;
+        if (ranged) {
+            if (file_offset > size || range_size > size - file_offset) {
+                return io_result_mk_error((sstream() << "byte range of '" << olean_fn << "' exceeds the file's " << size << " bytes").str());
+            }
+            size = range_size;
+            if (lseek(fd.get(), file_offset, SEEK_SET) == -1) {
+                return io_result_mk_error((sstream() << "failed to seek in '" << olean_fn << "': " << strerror(errno)).str());
+            }
+        }
 
         olean_header default_header = {};
         olean_header header;
@@ -509,7 +545,7 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
 #endif
             ;
         buffer = static_cast<char *>(mmap(base_addr, size, PROT_READ | PROT_WRITE,
-            mmap_flags, fd.get(), 0));
+            mmap_flags, fd.get(), static_cast<off_t>(file_offset)));
         if (buffer != MAP_FAILED && buffer == base_addr) {
             is_mmap = true;
         } else {
@@ -551,7 +587,7 @@ extern "C" LEAN_EXPORT object * lean_compacted_region_read(b_obj_arg ofname, b_o
 #endif
                 return io_result_mk_error(msg.str());
             }
-            lseek(fd.get(), 0, SEEK_SET);
+            lseek(fd.get(), file_offset, SEEK_SET);
             ssize_t r = readn(fd.get(), buffer, size);
             if (r < 0 || r != static_cast<ssize_t>(size)) {
                 int read_errno = errno;

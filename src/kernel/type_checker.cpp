@@ -1136,6 +1136,80 @@ bool type_checker::is_def_eq_unit_like(expr const & t, expr const & s) {
     return is_def_eq_core(t_type, infer_type(s));
 }
 
+/* Proof irrelevance restricted to applications of theorem constants whose propositions are syntactically equal,
+   so that deciding it never requires a full definitional-equality check. */
+bool type_checker::cheap_proof_irrel(expr const & t, expr const & s) {
+    expr const & tf = get_app_fn(t);
+    expr const & sf = get_app_fn(s);
+    if (!is_constant(tf) || !is_constant(sf))
+        return false;
+    optional<constant_info> ti = env().find(const_name(tf));
+    optional<constant_info> si = env().find(const_name(sf));
+    if (!ti || !si || !ti->is_theorem() || !si->is_theorem())
+        return false;
+    expr t_type = infer_type(t);
+    expr s_type = infer_type(s);
+    return t_type == s_type || succeeded_before(t_type, s_type);
+}
+
+/* Bounded attempt to show `t =?= s` using only syntactic equality, the positive cache, `cheap_proof_irrel`,
+   congruence on projections and on applications with matching heads, and lazy head unfolding of definitions
+   (theorems are never unfolded). `budget` counts work across the whole attempt: every visited pair costs 1 and
+   every unfolding 4, so the walk over large, nearly-equal terms is bounded too. Returns false, meaning "unknown",
+   as soon as `depth` or `budget` runs out or neither side can be unfolded. Every `true` is
+   justified by delta reduction, congruence or proof irrelevance. */
+bool type_checker::cheap_congr_eq(expr t, expr s, unsigned depth, unsigned & budget) {
+    while (true) {
+        if (t == s || succeeded_before(t, s))
+            return true;
+        if (depth == 0 || budget == 0)
+            return false;
+        budget--;
+        if (cheap_proof_irrel(t, s))
+            return true;
+        if (is_proj(t) && is_proj(s)) {
+            if (proj_sname(t) == proj_sname(s) && proj_idx(t) == proj_idx(s) &&
+                cheap_congr_eq(proj_expr(t), proj_expr(s), depth - 1, budget))
+                return true;
+        } else if (is_app(t) && is_app(s) && get_app_num_args(t) == get_app_num_args(s)) {
+            expr const & tf = get_app_fn(t);
+            expr const & sf = get_app_fn(s);
+            bool same_head =
+                (is_constant(tf) && is_constant(sf) && const_name(tf) == const_name(sf) &&
+                 is_def_eq(const_levels(tf), const_levels(sf))) ||
+                (is_fvar(tf) && tf == sf) ||
+                (is_proj(tf) && is_proj(sf) && proj_sname(tf) == proj_sname(sf) && proj_idx(tf) == proj_idx(sf) &&
+                 cheap_congr_eq(proj_expr(tf), proj_expr(sf), depth - 1, budget));
+            if (same_head) {
+                expr a = t, b = s;
+                bool args_ok = true;
+                while (is_app(a)) {
+                    if (!cheap_congr_eq(app_arg(a), app_arg(b), depth - 1, budget)) {
+                        args_ok = false;
+                        break;
+                    }
+                    a = app_fn(a);
+                    b = app_fn(b);
+                }
+                if (args_ok)
+                    return true;
+            }
+        }
+        optional<constant_info> dt = is_delta(t);
+        optional<constant_info> ds = is_delta(s);
+        if (dt && dt->is_theorem()) dt = none_constant_info();
+        if (ds && ds->is_theorem()) ds = none_constant_info();
+        if (!dt && !ds || budget < 4)
+            return false;
+        budget -= 4;
+        int c = (dt && ds) ? compare(dt->get_hints(), ds->get_hints()) : (dt ? -1 : 1);
+        if (c <= 0)
+            t = whnf_core(*unfold_definition(t), true, true);
+        if (c >= 0)
+            s = whnf_core(*unfold_definition(s), true, true);
+    }
+}
+
 bool type_checker::is_def_eq_core(expr const & t, expr const & s) {
     scope_rec_depth guard;
     check_system("is_definitionally_equal", /* do_check_interrupted */ true);
@@ -1185,6 +1259,15 @@ bool type_checker::is_def_eq_core(expr const & t, expr const & s) {
         expr t_c = proj_expr(t_n);
         expr s_c = proj_expr(s_n);
         if (lazy_delta_proj_reduction(t_c, s_c, proj_sname(t_n), proj_idx(t_n)))
+            return true;
+    }
+
+    // Applied projections `a.i x_1 ... x_n =?= b.i y_1 ... y_n`: before `whnf` below reduces the projections (which
+    // can unfold `a` and `b` completely), try a bounded congruence check that succeeds cheaply when `a` and `b` are
+    // nearly identical, e.g. differ only in proof arguments. On "unknown" we fall through unchanged.
+    if (is_app(t_n) && is_app(s_n) && is_proj(get_app_fn(t_n)) && is_proj(get_app_fn(s_n))) {
+        unsigned budget = 256;
+        if (cheap_congr_eq(t_n, s_n, 12, budget))
             return true;
     }
 

@@ -10,6 +10,7 @@ Author: Leonardo de Moura
 #include <algorithm>
 #include <vector>
 #include <deque>
+#include <thread>
 #include <cmath>
 #include <lean/lean.h>
 #include "runtime/object.h"
@@ -776,6 +777,24 @@ struct scoped_current_task_object : flet<lean_task_object *> {
     scoped_current_task_object(lean_task_object * t):flet(g_current_task_object, t) {}
 };
 
+/*
+Inline task mode (`LEAN_INLINE_TASKS=1`), for processes that run on a single CPU, such as a proof checker in a
+one-vCPU VM. The task manager starts no threads. A task waits in the queue until a thread waits for it
+(`Task.get`, `IO.wait`, `IO.waitAny`); the waiting thread then runs queued tasks itself, in queue order, until the
+task it waits for has finished. Tasks nobody waits for run when the task manager shuts down. Dedicated tasks may
+block on IO, so they run as soon as they are spawned. Only the thread that created the task manager may use it, so
+no object is ever reachable from two threads and nothing is marked multi-threaded: reference counts stay
+non-atomic. Each task runs with its own heartbeat counts, as on a worker thread, and the caller's are restored
+afterwards. Waiting for a task that no queued task can finish panics instead of hanging.
+*/
+static bool g_inline_tasks = false;
+
+/* Where inline mode cannot go on: prints a backtrace first, as panics do (unless `LEAN_BACKTRACE=0`). */
+[[noreturn]] static void inline_tasks_panic(char const * msg) {
+    lean_panic_print_backtrace(true);
+    lean_internal_panic(msg);
+}
+
 class task_manager {
     mutex                                         m_mutex;
     std::vector<std::unique_ptr<lthread>>         m_std_workers;
@@ -789,6 +808,35 @@ class task_manager {
     condition_variable                            m_task_finished_cv;
     condition_variable                            m_dedicated_finished_cv;
     bool                                          m_shutting_down{false};
+    bool                                          m_inline{false}; // see `g_inline_tasks`
+    // Inline mode: the first thread that uses the task manager. That need not be the thread that created it: the
+    // `lean` executable creates it on the main thread, then runs the frontend on a thread with a larger stack.
+    std::atomic<std::thread::id>                  m_owner{};
+
+    void check_owner() {
+        if (!m_inline)
+            return;
+        std::thread::id owner{}, me = std::this_thread::get_id();
+        if (!m_owner.compare_exchange_strong(owner, me) && owner != me)
+            inline_tasks_panic("LEAN_INLINE_TASKS: a task was used from a second thread");
+    }
+
+    /* Inline mode: removes `t` from the queue if it is there. A wait runs the task it waits for before unrelated
+       queued tasks, which might themselves wait for something that the waiting code has yet to do. */
+    lean_task_object * take_queued(lean_task_object * t) {
+        lean_task_imp * imp = t->m_imp.load(std::memory_order_relaxed);
+        if (t->m_value || !imp || imp->m_prio > LEAN_MAX_PRIO)
+            return nullptr;
+        std::deque<lean_task_object *> & q = m_queues[imp->m_prio];
+        auto it = std::find(q.begin(), q.end(), t);
+        if (it == q.end())
+            return nullptr;
+        q.erase(it);
+        m_queues_size--;
+        while (m_max_prio > 0 && m_queues[m_max_prio].empty())
+            --m_max_prio;
+        return t;
+    }
 
     lean_task_object * dequeue() {
         lean_assert(m_queues_size != 0);
@@ -816,13 +864,18 @@ class task_manager {
             return;
         }
         if (prio > LEAN_MAX_PRIO) {
-            spawn_dedicated_worker(t);
+            if (m_inline)
+                run_task(lock, t);
+            else
+                spawn_dedicated_worker(t);
             return;
         }
         if (prio > m_max_prio)
             m_max_prio = prio;
         m_queues[prio].push_back(t);
         m_queues_size++;
+        if (m_inline)
+            return;
         if (!m_idle_std_workers && m_std_workers.size() < m_max_std_workers)
             spawn_worker();
         else
@@ -904,6 +957,19 @@ class task_manager {
     }
 
     void run_task(unique_lock<mutex> & lock, lean_task_object * t) {
+        if (m_inline) {
+            // The task runs as on a worker thread; the caller gets its heartbeat counts back.
+            uint64_t num_heartbeats = get_num_heartbeats();
+            size_t heartbeat = get_heartbeat();
+            run_task_core(lock, t);
+            set_heartbeats(num_heartbeats);
+            set_heartbeat(heartbeat);
+        } else {
+            run_task_core(lock, t);
+        }
+    }
+
+    void run_task_core(unique_lock<mutex> & lock, lean_task_object * t) {
         lean_task_imp* imp = t->m_imp.load(std::memory_order_relaxed);
         lean_assert(imp);
         if (imp->m_deleted) {
@@ -946,7 +1012,8 @@ class task_manager {
     }
 
     void resolve_core(unique_lock<mutex> & lock, lean_task_object * t, object * v) {
-        mark_mt(v);
+        if (!m_inline)
+            mark_mt(v);
         t->m_value = v;
         lean_task_imp * imp = t->m_imp.exchange(nullptr, std::memory_order_relaxed);
         handle_finished(lock, t, imp);
@@ -986,11 +1053,21 @@ class task_manager {
     }
 
 public:
-    task_manager(unsigned max_std_workers):
-        m_max_std_workers(max_std_workers) {
+    task_manager(unsigned max_std_workers, bool inline_mode = false):
+        m_max_std_workers(max_std_workers), m_inline(inline_mode) {
     }
 
     ~task_manager() {
+        if (m_inline) {
+            // What a worker would still run after shutdown starts. The thread that used the task manager has
+            // finished by now (the `lean` executable joins it first), so this thread takes over.
+            m_owner.store(std::this_thread::get_id());
+            unique_lock<mutex> lock(m_mutex);
+            m_shutting_down = true;
+            while (m_queues_size > 0)
+                run_task(lock, dequeue());
+            return;
+        }
         {
             unique_lock<mutex> lock(m_mutex);
             m_shutting_down = true;
@@ -1009,11 +1086,13 @@ public:
     }
 
     void enqueue(lean_task_object * t) {
+        check_owner();
         unique_lock<mutex> lock(m_mutex);
         enqueue_core(lock, t);
     }
 
     void resolve(lean_task_object * t, object * v) {
+        check_owner();
         if (t->m_value) {
             dec(v);
             return;
@@ -1028,6 +1107,7 @@ public:
     }
 
     void add_dep(lean_task_object * t1, lean_task_object * t2) {
+        check_owner();
         lean_assert(t2->m_value == nullptr);
         if (t1->m_value) {
             enqueue(t2);
@@ -1054,6 +1134,19 @@ public:
         if (g_current_task_object && g_current_task_object->m_imp.load(std::memory_order_relaxed)->m_prio == LEAN_SYNC_PRIO) {
             lean_panic("`Task.get` called from a `(sync := true)` task");
         }
+        if (m_inline) {
+            check_owner();
+            while (!t->m_value) {
+                if (lean_task_object * q = take_queued(t)) {
+                    run_task(lock, q);
+                    continue;
+                }
+                if (m_queues_size == 0)
+                    inline_tasks_panic("LEAN_INLINE_TASKS: waiting for a task that no queued task can finish");
+                run_task(lock, dequeue());
+            }
+            return;
+        }
         if (in_pool) {
             m_max_std_workers++;
             if (m_idle_std_workers == 0)
@@ -1074,6 +1167,16 @@ public:
         while (true) {
             if (object * t = wait_any_check(task_list))
                 return t;
+            if (m_inline) {
+                check_owner();
+                lean_task_object * q = nullptr;
+                for (object * it = task_list; !q && !lean_is_scalar(it); it = lean_ctor_get(it, 1))
+                    q = take_queued(lean_to_task(lean_ctor_get(it, 0)));
+                if (!q && m_queues_size == 0)
+                    inline_tasks_panic("LEAN_INLINE_TASKS: waiting for tasks that no queued task can finish");
+                run_task(lock, q ? q : dequeue());
+                continue;
+            }
             m_task_finished_cv.wait(lock);
         }
     }
@@ -1120,13 +1223,22 @@ public:
 
 static task_manager * g_task_manager = nullptr;
 
+/* A task manager with `num_workers` workers, or none if that is 0; an inline one if `LEAN_INLINE_TASKS=1`. */
+static task_manager * new_task_manager(unsigned num_workers) {
+#if defined(LEAN_MULTI_THREAD)
+    char const * inline_tasks = std::getenv("LEAN_INLINE_TASKS");
+    g_inline_tasks = inline_tasks && std::string(inline_tasks) == "1";
+    if (g_inline_tasks)
+        return new task_manager(0, true);
+    if (num_workers > 0)
+        return new task_manager(num_workers);
+#endif
+    return nullptr;
+}
+
 extern "C" LEAN_EXPORT void lean_init_task_manager_using(unsigned num_workers) {
     lean_assert(g_task_manager == nullptr);
-#if defined(LEAN_MULTI_THREAD)
-    if (num_workers > 0) {
-        g_task_manager = new task_manager(num_workers);
-    }
-#endif
+    g_task_manager = new_task_manager(num_workers);
 }
 
 static unsigned get_lean_num_threads() {
@@ -1156,11 +1268,7 @@ extern "C" LEAN_EXPORT void lean_finalize_task_manager() {
 
 scoped_task_manager::scoped_task_manager(unsigned num_workers) {
     lean_assert(g_task_manager == nullptr);
-#if defined(LEAN_MULTI_THREAD)
-    if (num_workers > 0) {
-        g_task_manager = new task_manager(num_workers);
-    }
-#endif
+    g_task_manager = new_task_manager(num_workers);
 }
 
 scoped_task_manager::~scoped_task_manager() {
@@ -1188,7 +1296,8 @@ static inline void lean_set_task_header(lean_object * o) {
 }
 
 static lean_task_object * alloc_task(obj_arg c, unsigned prio, bool keep_alive) {
-    lean_mark_mt(c);
+    if (!g_inline_tasks)
+        lean_mark_mt(c);
     lean_task_object * o = (lean_task_object*)lean_alloc_small_object(sizeof(lean_task_object));
     lean_set_task_header((lean_object*)o);
     o->m_value = nullptr;
@@ -1285,7 +1394,8 @@ static obj_res task_bind_fn1(obj_arg x, obj_arg f, obj_arg) {
         lean_assert(imp);
         lean_assert(imp->m_closure == nullptr);
         obj_res c = mk_closure_2_1(task_bind_fn2, new_task);
-        mark_mt(c);
+        if (!g_inline_tasks)
+            mark_mt(c);
         imp->m_closure = c;
         return nullptr; /* notify queue that task did not finish yet. */
     }

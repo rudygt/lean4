@@ -17,6 +17,9 @@ LEAN_EXPORT void inc_heartbeat();
 
 /** \brief Reset thread local counter for approximating elapsed time. */
 LEAN_EXPORT void reset_heartbeat();
+/** \brief The current thread's heartbeat count, and setting it (to restore it). */
+LEAN_EXPORT size_t get_heartbeat();
+LEAN_EXPORT void set_heartbeat(size_t count);
 
 /** \brief Threshold on the number of heartbeats. check_system will throw
     an exception if a thread exceeds the limit. The default is unlimited.

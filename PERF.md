@@ -20,6 +20,7 @@ This is a personal fork, not an official Lean release.
 |---|---|---|
 | build: report the base release's githash | rule 1 | `lean --githash` equals the official build's |
 | runtime: scalar fast path in `lean_nat_gcd` | Euclid on two scalars, no GMP allocation | Graviton5: 311 → 405 proofs/s as a binary patch on the same commit |
+| build: `LEAN_STDLIB_LEANC_FLAGS` | C flags for Lean's own libraries only, not embedded in `leanc` | lets a profile-guided build stay a drop-in (below) |
 
 The gcd change is not needed from v4.38 on (lean4 #16240 reimplements big numbers in Lean, with a scalar gcd).
 
@@ -47,6 +48,24 @@ build/release/stage1/bin/lean --githash   # must print the tag's commit
   `bin/lean`, `bin/lake` and `lib/lean/lib*.so` replaced by the build's. That keeps the release's exact `.olean`
   files, and its bundled clang for `leanc`.
 
+### Profile-guided (PGO) build
+
+Same source, built twice with clang. First with `-fprofile-generate`, then trained on a workload, then with
+`-fprofile-use`. `LEAN_STDLIB_LEANC_FLAGS` takes the flags to Lean's own C (built by Lake). `LEAN_EXTRA_CXX_FLAGS`
+takes them to the runtime, and `LEANC_OPTS` to the shared-library links. The `STAGE1_` prefix keeps them out of stage0:
+
+```sh
+F="-fprofile-generate=$PWD/build/pgo-raw"   # then: -fprofile-use=lean.profdata -Wno-profile-instr-unprofiled
+                                            #       -Wno-profile-instr-out-of-date -Wno-profile-instr-missing
+cmake --preset release -B build/gen -DLEAN_SPECIAL_VERSION_DESC=rc1-perf.1-pgo \
+  -DLEAN_PLATFORM_TARGET=x86_64-unknown-linux-gnu "-DSTAGE1_LEAN_STDLIB_LEANC_FLAGS=$F" \
+  "-DSTAGE1_LEAN_EXTRA_CXX_FLAGS=$F" "-DSTAGE1_LEANC_OPTS=$F" "-DSTAGE1_LEAN_EXTRA_LINKER_FLAGS=$F"
+# train with LLVM_PROFILE_FILE=train/lean-%4m.profraw, then: llvm-profdata merge -o lean.profdata train/*.profraw
+```
+
+`LEANC_EXTRA_CC_FLAGS` would also reach Lake, but it is embedded in `leanc`, so user code (and Mathlib's native
+objects) would be built with the flags too. leanmr's `research/lean-perf/pgo.sh` runs the whole thing.
+
 ## Checked (rperf/v4.37.0-rc1, 2026-12-13, x86_64)
 
 - `lean --githash` prints `0b77e129...`, the same as the official release.
@@ -59,6 +78,20 @@ build/release/stage1/bin/lean --githash   # must print the tag's commit
 |---|---:|---:|---:|
 | interpreted (as `lake build` runs it) | 1,063.5 s | 944.6 s | 1.13× |
 | native (`Mathlib:shared` loaded) | 431.9 s | 300.9 s | 1.44× |
+
+- PGO build (`rc1-perf.1-pgo`), trained on Workbook proofs 1,000-1,299 (both modes; the parity set is the first
+  1,000). Built with Ubuntu's clang 18.1.3, the plain build above with 18.1.8. Run against the plain build in one
+  parity run each:
+
+| Mathlib | perf.1 | perf.1-pgo | Speedup | Against the official release |
+|---|---:|---:|---:|---:|
+| interpreted | 945.7 s | 814.3 s | 1.16× | 1.31× |
+| native | 309.4 s | 251.5 s | 1.23× | 1.72× |
+
+  Output identical, no failing proofs. `lake build --no-build` finds `Mathlib` (18,293) and `Mathlib:shared`
+  (27,495) up to date, and `leanc --print-cflags` matches the release's. The plain build's times repeat the first
+  parity run's within 3%. The last column divides that first run's official times by these.
+  Not yet measured: workloads unlike the training proofs (for example `lake build` of Mathlib itself).
 
 ## Moving to a new tag
 

@@ -1322,7 +1322,10 @@ string(REPLACE "ROOT" "${CMAKE_BINARY_DIR}" LEANC_CC "${LEANC_CC}")
 string(REPLACE "ROOT" "${CMAKE_BINARY_DIR}" LEANC_INTERNAL_FLAGS "${LEANC_INTERNAL_FLAGS}")
 
 toml_escape("${LEAN_EXTRA_OPTS}" LEAN_EXTRA_OPTS_TOML)
-toml_escape("${LEANC_EXTRA_CC_FLAGS}" LEAN_MORE_LEANC_ARGS_TOML)
+# Flags for compiling Lean's own libraries only. Unlike `LEANC_EXTRA_CC_FLAGS`, they are not embedded in `leanc` and
+# so do not reach code that users compile with the toolchain. rperf branches use them for profile-guided builds.
+set(LEAN_STDLIB_LEANC_FLAGS "" CACHE STRING "Additional C compiler flags for Lean's own libraries, not embedded in leanc")
+toml_escape("${LEANC_EXTRA_CC_FLAGS} ${LEAN_STDLIB_LEANC_FLAGS}" LEAN_MORE_LEANC_ARGS_TOML)
 # These are passed as untraced arguments because they include the sysroot path.
 # However, as they are untraced, Lake will not invalidate build artifacts if the sysroot changes.
 # As such, care must be taken when changing sysroots. Locally, artifacts can be manually cleaned via

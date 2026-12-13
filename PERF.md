@@ -1,0 +1,66 @@
+# Performance branches
+
+`rperf/<tag>` = an upstream Lean release tag plus a short stack of performance commits, one commit per change.
+This is a personal fork, not an official Lean release.
+
+## Rules
+
+1. **Drop-in for the release.** The build reports the tag's commit as its githash (`src/perf-base-githash`), so the
+   `.olean` files, Lake traces and Mathlib's cache made with the official release stay valid. `lean --version` shows
+   the suffix, for example `4.37.0-rc1-perf.1`.
+2. **Runtime and build changes only.** The C/C++ runtime, the interpreter, the allocator and compiler flags may change.
+   The kernel, the elaborator, the `.olean` format and Lean sources (`src/Init`, `src/Lean`, ...) may not. Results must
+   be identical to the release's; only speed changes.
+3. **Parity before a release tag** (`<tag>-perf.N`): Lean's test suite, plus the same verdicts as the official release
+   on a proof corpus (leanmr: the 1,000 Workbook proofs).
+
+## Changes on rperf/v4.37.0-rc1
+
+| Commit | Change | Evidence |
+|---|---|---|
+| build: report the base release's githash | rule 1 | `lean --githash` equals the official build's |
+| runtime: scalar fast path in `lean_nat_gcd` | Euclid on two scalars, no GMP allocation | Graviton5: 311 → 405 proofs/s as a binary patch on the same commit |
+
+The gcd change is not needed from v4.38 on (lean4 #16240 reimplements big numbers in Lean, with a scalar gcd).
+
+## Build
+
+As the release does, with libuv 1.53.0 (Ubuntu 24.04's 1.48 lacks `UV_ENOEXEC`) built static from the official
+tarball (SHA-256 in `.github/workflows/build-template.yml`), and clang:
+
+```sh
+cd build/deps/src && curl -fsSLO https://dist.libuv.org/dist/v1.53.0/libuv-v1.53.0-dist.tar.gz   # check the SHA-256
+tar xf libuv-v1.53.0-dist.tar.gz && cd libuv-1.53.0
+CC=clang ./configure --prefix="$PWD/../../libuv" --disable-shared --enable-static && make -j && make install
+cd ../../../..
+export CC=clang CXX=clang++ PKG_CONFIG_PATH=$PWD/build/deps/libuv/lib/pkgconfig
+cmake --preset release -DLEAN_SPECIAL_VERSION_DESC=rc1-perf.1 -DLEAN_PLATFORM_TARGET=x86_64-unknown-linux-gnu
+make -C build/release -j"$(nproc)"
+build/release/stage1/bin/lean --githash   # must print the tag's commit
+```
+
+- `LEAN_PLATFORM_TARGET` must be the release's triple (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`).
+  Lake keys native objects (`Mathlib:shared`) on it. Ubuntu's clang says `x86_64-pc-linux-gnu`, and Lake then
+  rebuilds them. `.olean` files are not affected.
+- The build's own `.olean` files differ from the release's only in their 40-byte header (version string and stage0
+  hash); the contents are identical. So a perf toolchain can also be assembled from the official release with
+  `bin/lean`, `bin/lake` and `lib/lean/lib*.so` replaced by the build's. That keeps the release's exact `.olean`
+  files, and its bundled clang for `leanc`.
+
+## Checked (rperf/v4.37.0-rc1, 2026-12-13, x86_64)
+
+- `lean --githash` prints `0b77e129...`, the same as the official release.
+- Mathlib `c47f9ad` (v4.37.0-rc1) from `lake exe cache get`: the perf toolchain's `lake build --no-build Mathlib`
+  finds all 18,293 targets up to date.
+- Parity on 1,000 Workbook proofs (leanmr `research/lean-perf/parity.py`, 3 chunks, `lean -j1`, one pinned CPU each,
+  import subtracted). The output is identical to the official release's, warnings included, and no proof fails:
+
+| Mathlib | Official | perf.1 | Speedup |
+|---|---:|---:|---:|
+| interpreted (as `lake build` runs it) | 1,063.5 s | 944.6 s | 1.13× |
+| native (`Mathlib:shared` loaded) | 431.9 s | 300.9 s | 1.44× |
+
+## Moving to a new tag
+
+`git rebase --onto <new tag> <old tag> rperf/<old tag>` on a new branch `rperf/<new tag>`. Then update
+`src/perf-base-githash` to the new tag's commit, and drop the changes upstream has absorbed.

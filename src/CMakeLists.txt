@@ -732,6 +732,13 @@ if(USE_GITHASH)
   else()
     message(STATUS "git commit sha1: ${GIT_SHA1}")
   endif()
+  # Performance branches (rperf/<tag>, see PERF.md) build an upstream release tag plus runtime-only changes. They report
+  # the tag's commit, kept in perf-base-githash, so that .olean files, Lake traces and Mathlib's cache made with the
+  # official release stay valid. `--version` tells the builds apart (LEAN_SPECIAL_VERSION_DESC, for example rc1-perf.1).
+  if(EXISTS "${LEAN_SOURCE_DIR}/perf-base-githash")
+    file(STRINGS "${LEAN_SOURCE_DIR}/perf-base-githash" GIT_SHA1 LIMIT_COUNT 1)
+    message(STATUS "perf build, reporting the base release's sha1: ${GIT_SHA1}")
+  endif()
 else()
   if(USE_LAKE AND STAGE EQUAL 0)
     # Embed the stage0 tree hash so Lake invalidates stage 1 on stage 0 changes.

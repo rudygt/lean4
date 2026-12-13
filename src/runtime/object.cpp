@@ -1667,9 +1667,12 @@ extern "C" LEAN_EXPORT lean_obj_res lean_nat_powmod(b_lean_obj_arg b, b_lean_obj
 
 extern "C" LEAN_EXPORT lean_obj_res lean_nat_gcd(b_lean_obj_arg a1, b_lean_obj_arg a2) {
     if (lean_is_scalar(a1)) {
-      if (lean_is_scalar(a2))
-        return mpz_to_nat(gcd(mpz::of_size_t(lean_unbox(a1)), mpz::of_size_t(lean_unbox(a2))));
-      else
+      if (lean_is_scalar(a2)) {
+        // Euclid on machine words: no `mpz` temporaries. The result is at most the smaller argument, so a scalar.
+        size_t x = lean_unbox(a1), y = lean_unbox(a2);
+        while (y != 0) { size_t t = x % y; x = y; y = t; }
+        return lean_box(x);
+      } else
         return mpz_to_nat(gcd(mpz::of_size_t(lean_unbox(a1)), mpz_value(a2)));
     } else {
       if (lean_is_scalar(a2))
